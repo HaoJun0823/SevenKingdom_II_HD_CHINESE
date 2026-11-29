@@ -2349,7 +2349,8 @@ bool InstallTextWrap() {
 //   差 0x28。因此整块由定位器按内容指纹（"Small\0\0\0PRDY\0\0\0\0Large…"）
 //   搜出来，表里只记「相对块起始的偏移」，两版通用。
 struct ExeLabel {
-    int off;                   // 相对标签块起始的偏移（块首 = "Small"）
+    int off;                   // 2.10F/2.10E 的相对偏移（块首 = "Small"）
+    int off227;                // 官方 2.27 的相对偏移（同批标签被重新排布）
     const char* en;            // 原英文（用作逐条指纹校验）
     const unsigned char* zh;   // Big5 字节（不含 NUL）
     int zhLen;
@@ -2367,17 +2368,21 @@ static const unsigned char EL_NORMAL[] = {0xA5,0xBF,0xB1,0x60};                 
 static const unsigned char EL_AUTOP[]  = {0xA6,0xDB,0xB0,0xCA,0xB4,0xA3,0xA5,0xDC,0xB7,0xF9,0xA4,0xCD};  // 自動提示盟友
 static const unsigned char EL_CEASE[]  = {0xB0,0xB1,0xA4,0xF5};                                          // 停火
 
+// 两套偏移均由字节级扫描真实 EXE 得到；2.27 一列已逐条核对英文原文指纹。
+// 旧版块首 "Small\0\0\0PRDY\0\0\0\0Large\0\0\0PRDN"（PRDY/PRDN 是占位串，占 8 字节/项）；
+// 2.27 删掉这两个占位串，标签整体前移，间距也从 0x10 压缩到 0x08。
 static const ExeLabel kExeLabels[] = {
-    { 0x00, "Small",  EL_SMALL,  sizeof(EL_SMALL),  6 },
-    { 0x10, "Large",  EL_LARGE,  sizeof(EL_LARGE),  6 },
-    { 0x20, "Select", EL_SELECT, sizeof(EL_SELECT), 7 },
-    { 0x30, "Change Display Mode", EL_CHGDSP, sizeof(EL_CHGDSP), 20 },
-    { 0x44, "Full Screen Mode",    EL_FULLSC, sizeof(EL_FULLSC), 17 },
-    { 0x60, "Windowed Mode",       EL_WINDOW, sizeof(EL_WINDOW), 14 },
-    { 0x78, "Diplomatic Requests", EL_DIPLO,  sizeof(EL_DIPLO),  20 },
-    { 0xA4, "Normal",  EL_NORMAL, sizeof(EL_NORMAL), 7 },
-    { 0xAC, "Auto Prompt for Allies", EL_AUTOP, sizeof(EL_AUTOP), 23 },
-    { 0xCC, "Above and Cease Fire",   EL_CEASE, sizeof(EL_CEASE), 21 },
+    //  旧版   2.27
+    { 0x00, 0x00, "Small",  EL_SMALL,  sizeof(EL_SMALL),  6 },
+    { 0x10, 0x08, "Large",  EL_LARGE,  sizeof(EL_LARGE),  6 },
+    { 0x20, 0x10, "Select", EL_SELECT, sizeof(EL_SELECT), 7 },
+    { 0x30, 0x18, "Change Display Mode", EL_CHGDSP, sizeof(EL_CHGDSP), 20 },
+    { 0x44, 0x3C, "Full Screen Mode",    EL_FULLSC, sizeof(EL_FULLSC), 17 },
+    { 0x60, 0x50, "Windowed Mode",       EL_WINDOW, sizeof(EL_WINDOW), 14 },
+    { 0x78, 0x60, "Diplomatic Requests", EL_DIPLO,  sizeof(EL_DIPLO),  20 },
+    { 0xA4, 0x74, "Normal",  EL_NORMAL, sizeof(EL_NORMAL), 7 },
+    { 0xAC, 0x7C, "Auto Prompt for Allies", EL_AUTOP, sizeof(EL_AUTOP), 23 },
+    { 0xCC, 0x94, "Above and Cease Fire",   EL_CEASE, sizeof(EL_CEASE), 21 },
 };
 
 void PatchExeStrings() {
@@ -2393,11 +2398,12 @@ void PatchExeStrings() {
     const uint32_t baseVa = LocVa(LOC_EXE_LABELS);
     int ok = 0, skip = 0;
     for (const ExeLabel& e : kExeLabels) {
-        uint8_t* p = const_cast<uint8_t*>(base) + e.off;
+        const int off = g_exeLabelLayout227 ? e.off227 : e.off;
+        uint8_t* p = const_cast<uint8_t*>(base) + off;
         const int enLen = (int)strlen(e.en);
         if (!InImageRange(p, (size_t)e.cap) || enLen + 1 > e.cap) { ++skip; continue; }
         if (memcmp(p, e.en, (size_t)enLen + 1) != 0) {      // 连同 NUL 一起校验
-            Log("[!] exe 标签指纹不符 @ %08X（%s），跳过\r\n", baseVa + e.off, e.en);
+            Log("[!] exe 标签指纹不符 @ %08X（%s），跳过\r\n", baseVa + off, e.en);
             ++skip;
             continue;
         }
@@ -2409,8 +2415,8 @@ void PatchExeStrings() {
         VirtualProtect(p, (SIZE_T)e.cap, old, &old);
         ++ok;
     }
-    Log("[O] exe 内置 UI 标签已本地化：%d 条（跳过 %d，指纹/空间不符）基址 %08X\r\n",
-        ok, skip, baseVa);
+    Log("[O] exe 内置 UI 标签已本地化：%d 条（跳过 %d，指纹/空间不符）基址 %08X（%s 布局）\r\n",
+        ok, skip, baseVa, g_exeLabelLayout227 ? "2.27" : "2.10F/2.10E");
 }
 
 bool InstallParagraph() {

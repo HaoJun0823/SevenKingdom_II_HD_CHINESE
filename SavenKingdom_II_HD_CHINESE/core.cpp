@@ -489,6 +489,22 @@ const char* const kExeLabelBlockPat =
     "53 6D 61 6C 6C 00 00 00 50 52 44 59 00 00 00 00"
     " 4C 61 72 67 65 00 00 00 50 52 44 4E";
 
+// 官方 2.27 的标签块：PRDY/PRDN 两个占位串被删掉，块首变成
+// "Small\0\0\0Large\0\0\0Select\0\0Change Display Mode\0"。
+// 原签名保持不动，只在它落空时才试这一条。
+const char* const kExeLabelBlockPat227 =
+    "53 6D 61 6C 6C 00 00 00 4C 61 72 67 65 00 00 00"
+    " 53 65 6C 65 63 74 00 00 43 68 61 6E 67 65 20 44"
+    " 69 73 70 6C 61 79 20 4D 6F 64 65 00";
+
+// 官方 2.27 的 put_bmp：函数主体与 2.10 相同，但 call rel32 之后多一条
+// NOP(90)，尾部 CC 对齐填充由 8 个变成 7 个 —— 原签名因此在 2.27 上 n=0。
+// 原签名保持不动，仅作为备用候选。
+const char* const kPutBmpPat227 =
+    "55 8B EC 51 89 4D ? A1 ? ? ? ? 50 8B 4D ? 51 8B 55 ? 52 8B 45 ? 50"
+    " 8B 4D ? 8B 91 ? ? ? ? 52 8B 45 ? 8B 88 ? ? ? ? 51 E8 ? ? ? ? 90"
+    " 8B E5 5D C2 0C 00 CC CC CC CC CC CC CC 55 8D 6C 24 8C";
+
 // win_flag / screen_h / screen_w 的宿主：一份被实例化 5 次的模板函数
 // （两端各 5 处，地址不同但字节完全相同）。取第一个匹配即可 —— 5 个实例
 // 读的是同三个全局。为确保不出错，逐个候选读回并做「尺寸合理性」筛选。
@@ -527,9 +543,56 @@ int FindAllMatches(const char* pat, void* out[32]) {
     return n;
 }
 
+// ── active_buf 槽的动态定位 ─────────────────────────────────
+// 旧版靠写死 RVA 0x28123C，但 2.27 该处已是 FF CC CC CC（代码对齐填充），
+// 读出来是 0xCCCCCCFF → ActiveBuf() 返回野指针 → 绘制时崩溃。
+// 引擎里几乎每条绘制路径都以 `8B 0D <abs> E8`（mov ecx,[active_buf]; call …）
+// 开头，实测 GOG/STEAM 该 abs 出现 498 次，2.27 出现 508 次，第二名只有
+// 150 次。取出现频次最高的操作数即当前版本的 active_buf 槽，天然跟随版本。
+void* FindActiveBufSlot() {
+    SegInfo s{};
+    if (!GetTextSegment(s)) return nullptr;
+    const size_t span = s.vsize < s.rawSize ? s.vsize : s.rawSize;
+    uint8_t* p = s.va;
+
+    const int kMaxSlots = 16;
+    struct Slot { uintptr_t va; int n; } cnt[kMaxSlots] = {};
+    int cntN = 0;
+
+    for (size_t i = 0; i + 7 <= span; ++i) {
+        if (p[i] != 0x8B || p[i + 1] != 0x0D || p[i + 6] != 0xE8) continue;
+        const uintptr_t va = static_cast<uintptr_t>(
+            *reinterpret_cast<const uint32_t*>(p + i + 2));
+        // 槽必须落在映像内，且其中存的是一个指向映像内的指针（active_buf 对象）
+        void* slot = reinterpret_cast<void*>(va);
+        if (!IsReadable(slot, 4)) continue;
+        const uintptr_t inner = static_cast<uintptr_t>(ReadImm32(
+            static_cast<const uint8_t*>(slot)));
+        if (!IsReadable(reinterpret_cast<void*>(inner), 4)) continue;
+
+        // 候选实测 <10 个，线性表足够
+        int idx = -1;
+        for (int k = 0; k < cntN; ++k) if (cnt[k].va == va) { idx = k; break; }
+        if (idx < 0 && cntN < kMaxSlots) {
+            idx = cntN++;
+            cnt[idx].va = va;
+            cnt[idx].n = 0;
+        }
+        if (idx >= 0) ++cnt[idx].n;
+    }
+
+    int best = -1;
+    for (int k = 0; k < cntN; ++k)
+        if (best < 0 || cnt[k].n > cnt[best].n) best = k;
+    // 真正的槽出现数百次；若最高频不足百次说明宿主结构变了，宁可退回写死 RVA。
+    if (best < 0 || cnt[best].n < 100) return nullptr;
+    return reinterpret_cast<void*>(cnt[best].va);
+}
+
 }  // namespace
 
 void* g_locAddr[LOC_N] = {};
+bool  g_exeLabelLayout227 = false;
 
 const char* LocName(LocId id) {
     switch (id) {
@@ -575,13 +638,30 @@ int LocateAll() {
         g_locAddr[e.id] = nullptr;
 
         if (e.kind == loc_kind::FIXEDVA) {
-            void* p = Rva(e.fallbackRva);
-            g_locAddr[e.id] = IsReadable(p, e.objSize) ? p : nullptr;
+            void* p = nullptr;
+            if (e.id == LOC_G_ACTIVE_BUF) {
+                p = FindActiveBufSlot();
+                if (p) {
+                    g_locAddr[e.id] = p;
+                    ++hit;
+                    Log("[O] active_buf 动态定位 @%08X（写死 RVA 会是 %08X）\r\n",
+                        LocVa(e.id), e.fallbackRva);
+                }
+            }
+            if (!p) p = Rva(e.fallbackRva);
+            if (!g_locAddr[e.id]) g_locAddr[e.id] = IsReadable(p, e.objSize) ? p : nullptr;
             ++konst;
             continue;
         }
 
         void* m = e.pat ? FindInTextPat(e.pat) : nullptr;
+        // 2.27 的 put_bmp 在 call 后多一条 NOP、CC 填充由 8 变 7，原签名在
+        // 该版 n=0。原签名保持不动，仅当它落空时才尝试新版候选。
+        bool alt = false;
+        if (!m && e.id == LOC_PUT_BMP) {
+            m = FindInTextPat(kPutBmpPat227);
+            alt = true;
+        }
         if (m) {
             uint8_t* cand;
             if (e.kind == loc_kind::FUNC) {
@@ -598,6 +678,7 @@ int LocateAll() {
             if (cand) {
                 g_locAddr[e.id] = cand;
                 ++hit;
+                if (alt) Log("[O] put_bmp 命中 2.27 备用签名 @%08X\r\n", LocVa(LOC_PUT_BMP));
                 continue;
             }
             Log("[!] %s 签名命中 %p 但换算后不可用（delta=%d），转兜底\r\n",
@@ -615,6 +696,10 @@ int LocateAll() {
 
     // ── 克隆函数里的三个全局 ──
     {
+        // active_buf 槽若在旧写死 RVA 之外，说明是 2.27：该版把 screen_w/h
+        // 挪到了运行时才初始化的段，DllMain 阶段读到的还是 0。此时尺寸
+        // 合理性筛选会把正确的地址误杀，故对 2.27 只校验地址合法性。
+        const bool is227 = (g_locAddr[LOC_G_ACTIVE_BUF] != Rva(RVA_ACTIVE_BUF));
         void* cands[32];
         const int nc = FindAllMatches(kClonePat, cands);
         for (int i = 0; i < nc; ++i) {
@@ -629,32 +714,43 @@ int LocateAll() {
             const int vw = *reinterpret_cast<const int*>(wd);
             const int vh = *reinterpret_cast<const int*>(h);
             // 尺寸合理性：逻辑画布是 1280x960，接受任何 16..4096 的合理值。
-            // 这道筛选让「读到别的变量」不可能被当成成功。
-            if (vw <= 16 || vw > 4096 || vh <= 16 || vh > 4096) continue;
+            // 这道筛选让「读到别的变量」不可能被当成成功。2.27 例外：
+            // 5 处克隆宿主交叉验证过地址一致，且注入时变量尚未初始化。
+            if (!is227 && (vw <= 16 || vw > 4096 || vh <= 16 || vh > 4096)) continue;
             g_locAddr[LOC_G_WIN_FLAG]   = w;
             g_locAddr[LOC_G_SCREEN_H]   = h;
             g_locAddr[LOC_G_SCREEN_W]   = wd;
             ++hit; ++hit; ++hit;
-            Log("[O] 克隆宿主 #%d @%08X → screen_w=%d screen_h=%d\r\n",
-                i, LocVa(LOC_G_SCREEN_W) - 0x3B, vw, vh);
+            Log("[O] 克隆宿主 #%d @%08X → screen_w=%d screen_h=%d%s\r\n",
+                i, LocVa(LOC_G_SCREEN_W) - 0x3B, vw, vh,
+                is227 ? "（2.27：注入时值未就绪，按地址采纳）" : "");
             break;
         }
         if (!g_locAddr[LOC_G_SCREEN_W]) {
-            g_locAddr[LOC_G_SCREEN_W] = Rva(RVA_SCREEN_W);
-            g_locAddr[LOC_G_SCREEN_H] = Rva(RVA_SCREEN_H);
-            g_locAddr[LOC_G_WIN_FLAG] = Rva(RVA_WINDOW_FLAG);
+            const uint32_t rw = is227 ? RVA_SCREEN_W_227 : RVA_SCREEN_W;
+            const uint32_t rh = is227 ? RVA_SCREEN_H_227 : RVA_SCREEN_H;
+            const uint32_t rf = is227 ? RVA_WINDOW_FLAG_227 : RVA_WINDOW_FLAG;
+            g_locAddr[LOC_G_SCREEN_W] = Rva(rw);
+            g_locAddr[LOC_G_SCREEN_H] = Rva(rh);
+            g_locAddr[LOC_G_WIN_FLAG] = Rva(rf);
             miss += 3;
-            Log("[F] screen_w/screen_h/win_flag 克隆定位失败，退回 RVA\r\n");
+            Log("[F] screen_w/screen_h/win_flag 克隆定位失败，退回 RVA %08X%s\r\n",
+                rw, is227 ? "（2.27）" : "");
         }
     }
 
     // ── exe 内置标签块（.rdata）──
     {
         void* blk = FindInImagePat(kExeLabelBlockPat);
+        bool is227 = false;
+        if (!blk) { blk = FindInImagePat(kExeLabelBlockPat227); is227 = true; }
+        // 兜底 RVA 是旧布局的地址，所以未命中时也按旧布局处理。
+        g_exeLabelLayout227 = is227;
         if (blk) {
             g_locAddr[LOC_EXE_LABELS] = blk;
             ++hit;
-            Log("[O] exe 标签块 @%08X\r\n", LocVa(LOC_EXE_LABELS));
+            Log("[O] exe 标签块 @%08X（%s 布局）\r\n",
+                LocVa(LOC_EXE_LABELS), is227 ? "2.27" : "2.10F/2.10E");
         } else {
             g_locAddr[LOC_EXE_LABELS] = Rva(RVA_EXE_LABELS);
             ++miss;

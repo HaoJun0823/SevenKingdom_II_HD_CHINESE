@@ -124,6 +124,12 @@ enum LocId {
 // 已定位地址表（core.cpp 定义）。未命中或未越界校验的项为 nullptr。
 extern void* g_locAddr[LOC_N];
 
+// exe 内置标签块的布局版本（由 LocateAll 按命中的签名设置）：
+//   false = 2.10F/2.10E 旧布局（块首 "Small\0\0\0PRDY\0\0\0\0Large\0\0\0PRDN"）
+//   true  = 官方 2.27 新布局（块首 "Small\0\0\0Large\0\0\0Select\0\0..."，PRDY/PRDN 已移除）
+// cjk.cpp 的 PatchExeStrings 据此选择每条标签的偏移。
+extern bool g_exeLabelLayout227;
+
 // 取已定位地址。inline 直读数组：热路径（逐字形 PutBmp / ScreenW）
 // 也要用它，不能有函数调用开销。
 inline void* Loc(LocId id) { return g_locAddr[id]; }
@@ -161,12 +167,21 @@ constexpr uint32_t RVA_PUT_WRAP        = 0x0C1A80;
 constexpr uint32_t RVA_SCREEN_W        = 0x2862A4;  // dword_6862A4  .rdata
 constexpr uint32_t RVA_SCREEN_H        = 0x2862A8;  // dword_6862A8  .rdata
 constexpr uint32_t RVA_WINDOW_FLAG     = 0x2864B3;  // byte_6864B3   .rdata
+// 2.27：代码段整体后移，克隆函数里这三个全局的 imm32 指向下述地址。
+// 由 5 处克隆宿主（0x4490C0 / 0x449E80 / 0x4CE470 / 0x4CE550 / 0x617240）
+// 交叉验证，五处取值完全一致。
+constexpr uint32_t RVA_SCREEN_W_227    = 0x2B8A5C;
+constexpr uint32_t RVA_SCREEN_H_227    = 0x2B8A60;
+constexpr uint32_t RVA_WINDOW_FLAG_227 = 0x2B8CB3;
 constexpr uint32_t RVA_LINE_COUNT      = 0x4D7F24;  // dword_8D7F24  .data
 constexpr uint32_t RVA_HYPER_COUNT     = 0x4D7D78;  // word_8D7D78   .data
 constexpr uint32_t RVA_HYPER_ARRAY     = 0x4D7D80;  // unk_8D7D80    .data
 constexpr uint32_t RVA_FONT_PAL        = 0x29CFE8;  // dword_69CFE8  .rdata
 constexpr uint32_t RVA_USE_BACK        = 0x8E3492;  // byte_CE3492   .data
-constexpr uint32_t RVA_ACTIVE_BUF      = 0x28123C;  // off_68123C    .rdata
+constexpr uint32_t RVA_ACTIVE_BUF      = 0x28123C;  // off_68123C    .rdata (2.10F/2.10E)
+// ★ 2.27 的 0x28123C 处已是 FF CC CC CC（代码填充），写死 RVA 会让
+//   ActiveBuf() 读到 0xCCCCCCFF，随后 mov ebx,[ebx+10Ch] 访问违例崩溃。
+//   该槽在 2.27 移到 0x2B4454，改由 FindActiveBufSlot() 按指令频次动态定位。
 constexpr uint32_t RVA_OEM_TABLE       = 0x281028;  // byte_681028   .rdata
 constexpr uint32_t RVA_EXE_LABELS      = 0x263A24;  // VA 0x663A24   .rdata
 
